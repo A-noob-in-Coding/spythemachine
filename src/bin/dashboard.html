@@ -166,6 +166,16 @@
     if (host.history.length > 60) host.history.shift();
   }
 
+  function forget(ids) {
+    for (const [id, host] of hosts) {
+      if (ids.has(id)) continue;
+      host.button.remove();
+      hosts.delete(id);
+      if (selected === id) selected = undefined;
+    }
+    selected ??= hosts.keys().next().value;
+  }
+
   function draw() {
     for (const h of hosts.values()) {
       const live = Boolean(h.data) && h.age < 6;
@@ -217,7 +227,9 @@
         $("hosts").replaceChildren();
         status("No agents. Add one: cargo run --bin client add <name>", false);
       } else {
-        text.split("\n\n").forEach(update);
+        const blocks = text.split("\n\n");
+        blocks.forEach(update);
+        forget(new Set(blocks.map(block => parse(block).Id)));
         draw();
       }
     } catch {

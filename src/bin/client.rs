@@ -71,15 +71,37 @@ fn add(name: &str, udp_port: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// The agents file without `name`, or None if no agent has that name.
+fn without(content: &str, name: &str) -> Option<String> {
+    let kept: String = content
+        .lines()
+        .filter(|line| line.splitn(3, ' ').nth(2) != Some(name))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    (kept.lines().count() < content.lines().count()).then_some(kept)
+}
+
+fn remove(name: &str) -> io::Result<()> {
+    let path = spytheserver::config_path("agents")?;
+    let kept = without(&std::fs::read_to_string(&path)?, name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no agent has this name"))?;
+    // Write a copy and rename it, so a failed write cannot lose the other agents.
+    spytheserver::write_private("agents.tmp", &kept, false)?;
+    std::fs::rename(spytheserver::config_path("agents.tmp")?, path)?;
+    println!("Removed {name}. Stop the agent on that server.");
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|arg| arg == "add") {
+    if let Some(command @ ("add" | "remove")) = args.first().map(String::as_str) {
         let result = match &args[1..] {
-            [name] => add(name, "9000"),
-            _ => Err(io::Error::other("usage: client add <name>")),
+            [name] if command == "add" => add(name, "9000"),
+            [name] => remove(name),
+            _ => Err(io::Error::other(format!("usage: client {command} <name>"))),
         };
         if let Err(e) = result {
-            eprintln!("Failed to add agent: {e}");
+            eprintln!("Failed to {command} agent: {e}");
             std::process::exit(1);
         }
         return;
@@ -214,6 +236,13 @@ mod tests {
         assert!(respond("GET / HTTP/1.1", &agents, &hosts).contains("<!doctype html>"));
         assert!(respond("GET /stats HTTP/1.1", &agents, &hosts).ends_with("Id: id1\nName: web one"));
         assert!(respond("", &agents, &hosts).starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn removes_only_the_exact_name() {
+        let file = "a s web\nb s web one\n";
+        assert_eq!(without(file, "web").as_deref(), Some("b s web one\n"));
+        assert_eq!(without(file, "we"), None);
     }
 
     #[test]
