@@ -6,10 +6,40 @@ use crate::{cpu::CPUInfo, memory::MemoryInfo};
 mod cpu;
 mod memory;
 
+const USAGE: &str = "Usage: agent                  send stats
+       agent register --url <client:port> --token <token>";
+
 fn main() {
-    let target = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "127.0.0.1:9000".to_string());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => run(),
+        ["register", "--url", url, "--token", token] => register(url, token),
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn register(url: &str, token: &str) {
+    let Some((id, secret)) = token.split_once('.') else {
+        eprintln!("Invalid token. Copy it from `client add <name>`.");
+        std::process::exit(2);
+    };
+    spytheserver::write_private("agent", &format!("{url}\n{id}\n{secret}\n"), false)
+        .expect("Failed to save agent config");
+    println!("Registered. Start sending with: agent");
+}
+
+fn run() {
+    let config = spytheserver::config_path("agent")
+        .and_then(std::fs::read_to_string)
+        .unwrap_or_default();
+    let [target, id, secret] = config.lines().collect::<Vec<_>>()[..] else {
+        eprintln!("Not registered.\n{USAGE}");
+        std::process::exit(1);
+    };
+
     let socket = UdpSocket::bind("0.0.0.0:0").expect("Failed to bind agent socket");
 
     let mut memory_info: MemoryInfo = MemoryInfo::new();
@@ -18,10 +48,6 @@ fn main() {
     if let Err(e) = cpu::collect_cpu_info(&mut cpu_info) {
         eprintln!("Failed to collect stats: {e}");
     }
-
-    // The client lists hosts by this name; if empty it falls back to the IP.
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    let host = host.trim();
 
     println!("Sending stats to {target}");
 
@@ -36,7 +62,7 @@ fn main() {
         }
 
         let message = format!(
-            "Host: {host}\nTotal RAM: {} MB\nUsed RAM: {} MB\nTotal Swap: {} MB\nUsed Swap: {} MB\nCached: {} MB\nCPU Usage: {:.2}%",
+            "Total RAM: {} MB\nUsed RAM: {} MB\nTotal Swap: {} MB\nUsed Swap: {} MB\nCached: {} MB\nCPU Usage: {:.2}%",
             memory_info.total_mem,
             memory_info.used_mem,
             memory_info.total_swap,
@@ -45,7 +71,10 @@ fn main() {
             cpu_info.cpu_stat,
         );
 
-        if let Err(e) = socket.send_to(message.as_bytes(), &target) {
+        if let Err(e) = socket.send_to(
+            spytheserver::sign(id, secret, spytheserver::now_ms(), &message).as_bytes(),
+            target,
+        ) {
             eprintln!("Failed to send stats: {e}");
         }
     }

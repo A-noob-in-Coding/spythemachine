@@ -53,6 +53,7 @@
   summary:focus-visible { outline: 2px solid var(--mem); outline-offset: 4px; }
   pre { color: var(--dim); margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .stale section { opacity: .5; }
+  .empty section, .empty .pair { display: none; }
   nav { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 12px; }
   nav button { font: inherit; color: inherit; text-align: left; cursor: pointer; min-width: 0; overflow-wrap: anywhere;
     background: var(--pane); border: 1px solid var(--rule); border-radius: 6px; padding: 10px 14px; }
@@ -109,7 +110,7 @@
   <section>
     <details>
     <summary>Last packet</summary>
-    <pre id="raw">Nothing received. Start the agent: cargo run --bin agent</pre>
+    <pre id="raw">Nothing received yet</pre>
     </details>
   </section>
 </main>
@@ -138,15 +139,16 @@
 
   function update(block) {
     const v = parse(block);
-    let host = hosts.get(v.Name);
+    let host = hosts.get(v.Id);
     if (!host) {
-      host = { name: v.Name, history: [], button: document.createElement("button") };
+      host = { id: v.Id, name: v.Name, history: [], button: document.createElement("button") };
       host.button.append(document.createElement("b"), document.createElement("span"));
-      host.button.onclick = () => { selected = host.name; draw(); };
+      host.button.onclick = () => { selected = host.id; draw(); };
       $("hosts").append(host.button);
-      hosts.set(host.name, host);
-      selected ??= host.name;
+      hosts.set(host.id, host);
+      selected ??= host.id;
     }
+    if (!v.Seq) return;
     host.age = Number(v["Age-Ms"]) / 1000;
     if (v.Seq === host.seq) return;
     const num = key => parseFloat(v[key]);
@@ -158,24 +160,30 @@
     host.seq = v.Seq;
     host.from = v.From;
     host.data = data;
-    // Everything after the four lines the client adds is the packet itself.
-    host.raw = block.split("\n").slice(4).join("\n");
+    // Everything after the five lines the client adds is the packet itself.
+    host.raw = block.split("\n").slice(5).join("\n");
     host.history.push(data.cpu);
     if (host.history.length > 60) host.history.shift();
   }
 
   function draw() {
     for (const h of hosts.values()) {
-      const live = h.age < 6;
+      const live = Boolean(h.data) && h.age < 6;
       h.button.className = live ? "" : "down";
-      h.button.setAttribute("aria-pressed", h.name === selected);
+      h.button.setAttribute("aria-pressed", h.id === selected);
       h.button.firstChild.textContent = h.name;
-      h.button.lastChild.textContent = !h.data ? "Unreadable packet"
+      h.button.lastChild.textContent = !h.data ? "Never reported"
         : !live ? `Down for ${Math.round(h.age)}s`
         : `CPU ${h.data.cpu.toFixed(0)}%, memory ${pct(h.data.used, h.data.total).toFixed(0)}%`;
     }
     const host = hosts.get(selected);
-    if (!host?.data) return;
+    if (!host) return;
+    // Nothing to draw yet: do not leave another host's numbers on screen.
+    document.body.classList.toggle("empty", !host.data);
+    if (!host.data) {
+      status(`${host.name} has never reported`, false);
+      return;
+    }
     status(host.age < 6 ? `Live from ${host.from}` : `No data from ${host.name} for ${Math.round(host.age)}s`, host.age < 6);
     $("raw").textContent = host.raw;
     const { total, used, cached, swapTotal, swapUsed, cpu } = host.data;
@@ -207,7 +215,7 @@
         hosts.clear();
         selected = undefined;
         $("hosts").replaceChildren();
-        status("Waiting for an agent", false);
+        status("No agents. Add one: cargo run --bin client add <name>", false);
       } else {
         text.split("\n\n").forEach(update);
         draw();

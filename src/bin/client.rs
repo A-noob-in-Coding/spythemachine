@@ -1,25 +1,91 @@
+use spytheserver::Packet;
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("dashboard.html");
 
-const MAX_HOSTS: usize = 64;
+/// A packet whose timestamp is further than this from our clock is rejected as a replay.
+const MAX_SKEW_MS: u64 = 60_000;
+
+struct Agent {
+    id: String,
+    secret: String,
+    name: String,
+}
 
 struct Sample {
-    seq: u64,
+    time: u64,
     from: SocketAddr,
     at: Instant,
     text: String,
 }
 
-// shortcut: hosts are keyed by the self-reported name, so equal names merge; use the token once agents have one.
+/// Last accepted sample per agent id.
 type Hosts = Arc<Mutex<BTreeMap<String, Sample>>>;
 
+// shortcut: the file is re-read for every packet and page poll so `add` needs no restart; cache it if hosts reach the hundreds.
+fn agents() -> Vec<Agent> {
+    let content = spytheserver::config_path("agents").and_then(std::fs::read_to_string);
+    match content {
+        Ok(content) => parse_agents(&content),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("Failed to read agents: {e}");
+            }
+            Vec::new()
+        }
+    }
+}
+
+fn parse_agents(content: &str) -> Vec<Agent> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, ' ');
+            Some(Agent {
+                id: parts.next()?.to_string(),
+                secret: parts.next()?.to_string(),
+                name: parts.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn add(name: &str, udp_port: &str) -> io::Result<()> {
+    let invalid = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return invalid("the name must not be empty or contain control characters");
+    }
+    if agents().iter().any(|agent| agent.name == name) {
+        return invalid("an agent with this name already exists");
+    }
+    let mut random = [0u8; 40];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let (id, secret) = (spytheserver::hex(&random[..8]), spytheserver::hex(&random[8..]));
+    spytheserver::write_private("agents", &format!("{id} {secret} {name}\n"), true)?;
+    println!("Added {name}. Run this on that server:\n");
+    println!("  agent register --url <this-machine>:{udp_port} --token {id}.{secret}");
+    Ok(())
+}
+
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "add") {
+        let result = match &args[1..] {
+            [name] => add(name, "9000"),
+            _ => Err(io::Error::other("usage: client add <name>")),
+        };
+        if let Err(e) = result {
+            eprintln!("Failed to add agent: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let mut args = args.into_iter();
     let udp_addr = args.next().unwrap_or_else(|| "127.0.0.1:9000".to_string());
     let web_addr = args.next().unwrap_or_else(|| "127.0.0.1:8080".to_string());
 
@@ -45,46 +111,51 @@ fn main() {
 
 fn receive(socket: UdpSocket, hosts: Hosts) {
     let mut buf = [0u8; 1024];
-    let mut seq = 0;
     loop {
         match socket.recv_from(&mut buf) {
             Ok((len, from)) => {
-                seq += 1;
                 let text = String::from_utf8_lossy(&buf[..len]);
-                store(&mut hosts.lock().unwrap(), seq, from, &text);
+                let now = spytheserver::now_ms();
+                store(&mut hosts.lock().unwrap(), &agents(), from, &text, now);
             }
             Err(e) => eprintln!("Failed to receive stats: {e}"),
         }
     }
 }
 
-fn store(hosts: &mut BTreeMap<String, Sample>, seq: u64, from: SocketAddr, text: &str) {
-    let name: String = text
-        .lines()
-        .find_map(|line| line.strip_prefix("Host: "))
-        .unwrap_or("")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
-    let name = if name.is_empty() {
-        from.ip().to_string()
-    } else {
-        name
+/// Keeps the packet only if a registered agent signed it and it is newer than the last one.
+fn store(
+    hosts: &mut BTreeMap<String, Sample>,
+    agents: &[Agent],
+    from: SocketAddr,
+    text: &str,
+    now: u64,
+) {
+    let Some(packet) = Packet::parse(text) else {
+        return;
     };
-    // Packets are unauthenticated, so cap how many hosts they can create.
-    if hosts.len() >= MAX_HOSTS && !hosts.contains_key(&name) {
+    let Some(agent) = agents.iter().find(|agent| agent.id == packet.id) else {
+        return;
+    };
+    if !packet.signed_with(&agent.secret) {
+        return;
+    }
+    if packet.time.abs_diff(now) > MAX_SKEW_MS {
+        eprintln!("Rejected {}: check the clocks on both machines", agent.name);
+        return;
+    }
+    if hosts.get(&agent.id).is_some_and(|last| packet.time <= last.time) {
         return;
     }
     // Blank lines separate hosts in /stats, so a packet must not contain any.
-    let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    let lines: Vec<&str> = packet.body.lines().filter(|line| !line.is_empty()).collect();
     let sample = Sample {
-        seq,
+        time: packet.time,
         from,
         at: Instant::now(),
         text: lines.join("\n"),
     };
-    hosts.insert(name, sample);
+    hosts.insert(agent.id.clone(), sample);
 }
 
 fn serve(mut stream: TcpStream, hosts: &Hosts) -> io::Result<()> {
@@ -98,24 +169,28 @@ fn serve(mut stream: TcpStream, hosts: &Hosts) -> io::Result<()> {
         header.clear();
     }
 
-    let response = respond(&request, &hosts.lock().unwrap());
+    let response = respond(&request, &agents(), &hosts.lock().unwrap());
     stream.write_all(response.as_bytes())
 }
 
-fn respond(request: &str, hosts: &BTreeMap<String, Sample>) -> String {
+fn respond(request: &str, agents: &[Agent], hosts: &BTreeMap<String, Sample>) -> String {
     let (status, content_type, body) = match request.split_whitespace().nth(1) {
         Some("/") => ("200 OK", "text/html", PAGE.to_string()),
         Some("/stats") => {
-            let blocks: Vec<String> = hosts
+            let blocks: Vec<String> = agents
                 .iter()
-                .map(|(name, s)| {
-                    format!(
-                        "Name: {name}\nSeq: {}\nFrom: {}\nAge-Ms: {}\n{}",
-                        s.seq,
-                        s.from,
-                        s.at.elapsed().as_millis(),
-                        s.text
-                    )
+                .map(|agent| {
+                    let head = format!("Id: {}\nName: {}", agent.id, agent.name);
+                    match hosts.get(&agent.id) {
+                        Some(s) => format!(
+                            "{head}\nSeq: {}\nFrom: {}\nAge-Ms: {}\n{}",
+                            s.time,
+                            s.from,
+                            s.at.elapsed().as_millis(),
+                            s.text
+                        ),
+                        None => head,
+                    }
                 })
                 .collect();
             ("200 OK", "text/plain", blocks.join("\n\n"))
@@ -133,24 +208,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn routes_and_hosts() {
+    fn routes() {
+        let hosts = BTreeMap::new();
+        let agents = parse_agents("id1 s web one\nbroken\n");
+        assert!(respond("GET / HTTP/1.1", &agents, &hosts).contains("<!doctype html>"));
+        assert!(respond("GET /stats HTTP/1.1", &agents, &hosts).ends_with("Id: id1\nName: web one"));
+        assert!(respond("", &agents, &hosts).starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn accepts_only_fresh_signed_packets() {
         let from: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let agents = parse_agents("id1 s web");
         let mut hosts = BTreeMap::new();
-        assert!(respond("GET / HTTP/1.1", &hosts).contains("<!doctype html>"));
-        assert!(respond("GET /stats HTTP/1.1", &hosts).ends_with("\r\n\r\n"));
-        assert!(respond("", &hosts).starts_with("HTTP/1.1 404"));
+        let mut send = |id, secret, time, body| {
+            let packet = spytheserver::sign(id, secret, time, body);
+            store(&mut hosts, &agents, from, &packet, 100_000);
+            hosts.get("id1").map(|s| s.text.clone())
+        };
 
-        store(&mut hosts, 1, from, "Host: a\n\nCPU Usage: 1.00%");
-        store(&mut hosts, 2, from, "Host: b");
-        store(&mut hosts, 3, from, "no name");
-        assert_eq!(hosts.keys().collect::<Vec<_>>(), ["127.0.0.1", "a", "b"]);
-        assert_eq!(hosts["a"].text, "Host: a\nCPU Usage: 1.00%");
-
-        for i in 0..100 {
-            store(&mut hosts, 4, from, &format!("Host: {i}"));
-        }
-        store(&mut hosts, 5, from, "Host: a");
-        assert_eq!(hosts.len(), MAX_HOSTS);
-        assert_eq!(hosts["a"].seq, 5);
+        assert_eq!(send("id2", "s", 100_000, "unknown id"), None);
+        assert_eq!(send("id1", "x", 100_000, "wrong secret"), None);
+        assert_eq!(send("id1", "s", 1, "too old"), None);
+        assert_eq!(send("id1", "s", 100_000, "a\n\nb").as_deref(), Some("a\nb"));
+        assert_eq!(send("id1", "s", 100_000, "replay").as_deref(), Some("a\nb"));
+        assert_eq!(send("id1", "s", 100_001, "next").as_deref(), Some("next"));
     }
 }
