@@ -19,6 +19,10 @@ fn main() {
         eprintln!("Failed to collect stats: {e}");
     }
 
+    // The client lists hosts by this name; if empty it falls back to the IP.
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let host = host.trim();
+
     println!("Sending stats to {target}");
 
     loop {
@@ -32,7 +36,7 @@ fn main() {
         }
 
         let message = format!(
-            "Total RAM: {} MB\nUsed RAM: {} MB\nTotal Swap: {} MB\nUsed Swap: {} MB\nCached: {} MB\nCPU Usage: {:.2}%",
+            "Host: {host}\nTotal RAM: {} MB\nUsed RAM: {} MB\nTotal Swap: {} MB\nUsed Swap: {} MB\nCached: {} MB\nCPU Usage: {:.2}%",
             memory_info.total_mem,
             memory_info.used_mem,
             memory_info.total_swap,

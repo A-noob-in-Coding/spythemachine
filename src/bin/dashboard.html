@@ -53,6 +53,14 @@
   summary:focus-visible { outline: 2px solid var(--mem); outline-offset: 4px; }
   pre { color: var(--dim); margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .stale section { opacity: .5; }
+  nav { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 12px; }
+  nav button { font: inherit; color: inherit; text-align: left; cursor: pointer; min-width: 0; overflow-wrap: anywhere;
+    background: var(--pane); border: 1px solid var(--rule); border-radius: 6px; padding: 10px 14px; }
+  nav button[aria-pressed="true"] { border-color: var(--mem); box-shadow: inset 3px 0 var(--mem); }
+  nav button:focus-visible { outline: 2px solid var(--mem); outline-offset: 2px; }
+  nav b::before { content: "● "; color: var(--mem); }
+  nav .down b::before { color: var(--bad); }
+  nav span { display: block; color: var(--dim); font-size: 13px; }
 </style>
 </head>
 <body>
@@ -61,6 +69,8 @@
     <h1>spytheserver</h1>
     <p id="link" class="down" role="status">Connecting</p>
   </header>
+
+  <nav id="hosts" aria-label="Hosts"></nav>
 
   <section>
     <div class="row top">
@@ -106,9 +116,8 @@
 <script>
   const $ = id => document.getElementById(id);
   const columns = Array.from({ length: 60 }, () => $("history").appendChild(document.createElement("i")));
-  const history = [];
-  let lastSeq;
-
+  const hosts = new Map();
+  let selected;
   const size = mb => mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : mb + " MB";
   const pct = (part, total) => total > 0 ? Math.min(100, Math.max(0, part / total * 100)) : 0;
 
@@ -118,19 +127,61 @@
     document.body.classList.toggle("stale", !ok);
   }
 
-  function show(text) {
+  function parse(block) {
     const v = {};
-    for (const line of text.split("\n")) {
-      const [key, value] = line.split(": ");
-      v[key] = parseFloat(value);
+    for (const line of block.split("\n")) {
+      const i = line.indexOf(": ");
+      if (i > 0) v[line.slice(0, i)] = line.slice(i + 2);
     }
-    const total = v["Total RAM"], used = v["Used RAM"], cached = v["Cached"];
-    const swapTotal = v["Total Swap"], swapUsed = v["Used Swap"], cpu = v["CPU Usage"];
-    if (![total, used, cached, swapTotal, swapUsed, cpu].every(Number.isFinite)) return;
+    return v;
+  }
+
+  function update(block) {
+    const v = parse(block);
+    let host = hosts.get(v.Name);
+    if (!host) {
+      host = { name: v.Name, history: [], button: document.createElement("button") };
+      host.button.append(document.createElement("b"), document.createElement("span"));
+      host.button.onclick = () => { selected = host.name; draw(); };
+      $("hosts").append(host.button);
+      hosts.set(host.name, host);
+      selected ??= host.name;
+    }
+    host.age = Number(v["Age-Ms"]) / 1000;
+    if (v.Seq === host.seq) return;
+    const num = key => parseFloat(v[key]);
+    const data = {
+      total: num("Total RAM"), used: num("Used RAM"), cached: num("Cached"),
+      swapTotal: num("Total Swap"), swapUsed: num("Used Swap"), cpu: num("CPU Usage"),
+    };
+    if (!Object.values(data).every(Number.isFinite)) return;
+    host.seq = v.Seq;
+    host.from = v.From;
+    host.data = data;
+    // Everything after the four lines the client adds is the packet itself.
+    host.raw = block.split("\n").slice(4).join("\n");
+    host.history.push(data.cpu);
+    if (host.history.length > 60) host.history.shift();
+  }
+
+  function draw() {
+    for (const h of hosts.values()) {
+      const live = h.age < 6;
+      h.button.className = live ? "" : "down";
+      h.button.setAttribute("aria-pressed", h.name === selected);
+      h.button.firstChild.textContent = h.name;
+      h.button.lastChild.textContent = !h.data ? "Unreadable packet"
+        : !live ? `Down for ${Math.round(h.age)}s`
+        : `CPU ${h.data.cpu.toFixed(0)}%, memory ${pct(h.data.used, h.data.total).toFixed(0)}%`;
+    }
+    const host = hosts.get(selected);
+    if (!host?.data) return;
+    status(host.age < 6 ? `Live from ${host.from}` : `No data from ${host.name} for ${Math.round(host.age)}s`, host.age < 6);
+    $("raw").textContent = host.raw;
+    const { total, used, cached, swapTotal, swapUsed, cpu } = host.data;
+    const history = host.history;
 
     $("cpu").textContent = cpu.toFixed(1) + "%";
-    history.push(cpu);
-    if (history.length > 60) history.shift();
     columns.forEach((c, i) => c.style.height = pct(history[i - 60 + history.length] ?? 0, 100) + "%");
     $("summary").textContent = `Average ${(history.reduce((a, b) => a + b, 0) / history.length).toFixed(1)}%, peak ${Math.max(...history).toFixed(1)}%`;
     $("history").setAttribute("aria-label",
@@ -150,19 +201,16 @@
   async function poll() {
     try {
       const res = await fetch("/stats", { signal: AbortSignal.timeout(3000) });
-      if (res.status === 204) {
+      const text = await res.text();
+      if (!text) {
+        // No hosts: either nothing has reported yet, or the client restarted.
+        hosts.clear();
+        selected = undefined;
+        $("hosts").replaceChildren();
         status("Waiting for an agent", false);
       } else {
-        const text = await res.text();
-        const age = Number(res.headers.get("X-Age-Ms")) / 1000;
-        const from = res.headers.get("X-From");
-        status(age < 6 ? `Live from ${from}` : `No data from ${from} for ${Math.round(age)}s`, age < 6);
-        const seq = res.headers.get("X-Seq");
-        if (seq !== lastSeq) {
-          lastSeq = seq;
-          $("raw").textContent = text;
-          show(text);
-        }
+        text.split("\n\n").forEach(update);
+        draw();
       }
     } catch {
       status("Client not reachable. Start it: cargo run --bin client", false);
