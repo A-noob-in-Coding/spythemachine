@@ -8,7 +8,19 @@ pub struct MemoryInfo {
     pub cached_mem: u64,
 }
 
-pub fn collect_memory() -> MemoryInfo {
+impl MemoryInfo {
+    pub fn new() -> Self {
+        MemoryInfo {
+            total_mem: 0,
+            used_mem: 0,
+            total_swap: 0,
+            used_swap: 0,
+            cached_mem: 0,
+        }
+    }
+}
+
+pub fn collect_memory(mem_info: &mut MemoryInfo) {
     let contents = fs::read_to_string("/proc/meminfo").expect("Failed to read /proc/meminfo");
 
     let mut total_mem: u64 = 0;
@@ -38,15 +50,9 @@ pub fn collect_memory() -> MemoryInfo {
         }
     }
 
-    MemoryInfo {
-        total_mem,
-        used_mem: total_mem - available_mem,
-        total_swap,
-        used_swap: total_swap - free_swap,
-        cached_mem,
-    }
+    mem_info.total_mem = total_mem;
+    mem_info.used_mem = total_mem - available_mem;
+    mem_info.total_swap = total_swap;
+    mem_info.used_swap = total_swap - free_swap;
+    mem_info.cached_mem = cached_mem;
 }
-
-// pub fn collect_cpu() {
-//     let info = fs::read_to_string("/proc/stat").expect("could not read cpu info");
-// }

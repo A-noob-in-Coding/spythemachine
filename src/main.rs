@@ -1,13 +1,17 @@
-mod stats;
+use crate::memory::MemoryInfo;
+
+mod memory;
 
 fn main() {
-    let info = stats::collect_memory();
+    let mut memory_info: MemoryInfo = MemoryInfo::new();
 
-    println!("Total RAM: {} MB", info.total_mem);
-    println!("Used RAM: {} MB", info.used_mem);
+    memory::collect_memory(&mut memory_info);
 
-    println!("Total Swap: {} MB", info.total_swap);
-    println!("Used Swap: {} MB", info.used_swap);
+    println!("Total RAM: {} MB", memory_info.total_mem);
+    println!("Used RAM: {} MB", memory_info.used_mem);
 
-    println!("Cached: {} MB", info.cached_mem);
+    println!("Total Swap: {} MB", memory_info.total_swap);
+    println!("Used Swap: {} MB", memory_info.used_swap);
+
+    println!("Cached: {} MB", memory_info.cached_mem);
 }
