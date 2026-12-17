@@ -1,5 +1,4 @@
 use std::fs;
-
 pub struct MemoryInfo {
     pub total_mem: u64,
     pub used_mem: u64,
