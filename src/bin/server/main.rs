@@ -15,15 +15,21 @@ fn main() {
     let mut memory_info: MemoryInfo = MemoryInfo::new();
     let mut cpu_info = CPUInfo::new();
     // CPU usage needs two samples, so take the first one before the loop.
-    cpu::collect_cpu_info(&mut cpu_info);
+    if let Err(e) = cpu::collect_cpu_info(&mut cpu_info) {
+        eprintln!("Failed to collect stats: {e}");
+    }
 
     println!("Sending stats to {target}");
 
     loop {
         std::thread::sleep(Duration::from_secs(2));
 
-        memory::collect_memory(&mut memory_info);
-        cpu::collect_cpu_info(&mut cpu_info);
+        if let Err(e) = memory::collect_memory(&mut memory_info)
+            .and_then(|()| cpu::collect_cpu_info(&mut cpu_info))
+        {
+            eprintln!("Failed to collect stats: {e}");
+            continue;
+        }
 
         let message = format!(
             "Total RAM: {} MB\nUsed RAM: {} MB\nTotal Swap: {} MB\nUsed Swap: {} MB\nCached: {} MB\nCPU Usage: {:.2}%",

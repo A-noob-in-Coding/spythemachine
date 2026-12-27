@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, io};
 pub struct MemoryInfo {
     pub total_mem: u64,
     pub used_mem: u64,
@@ -19,8 +19,8 @@ impl MemoryInfo {
     }
 }
 
-pub fn collect_memory(mem_info: &mut MemoryInfo) {
-    let contents = fs::read_to_string("/proc/meminfo").expect("Failed to read /proc/meminfo");
+pub fn collect_memory(mem_info: &mut MemoryInfo) -> io::Result<()> {
+    let contents = fs::read_to_string("/proc/meminfo")?;
 
     let mut total_mem: u64 = 0;
     let mut available_mem: u64 = 0;
@@ -49,9 +49,15 @@ pub fn collect_memory(mem_info: &mut MemoryInfo) {
         }
     }
 
+    // Missing or unparsable values were read as 0 above.
+    if total_mem == 0 || available_mem > total_mem || free_swap > total_swap {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid /proc/meminfo"));
+    }
+
     mem_info.total_mem = total_mem;
     mem_info.used_mem = total_mem - available_mem;
     mem_info.total_swap = total_swap;
     mem_info.used_swap = total_swap - free_swap;
     mem_info.cached_mem = cached_mem;
+    Ok(())
 }

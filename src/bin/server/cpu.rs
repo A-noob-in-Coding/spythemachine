@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, io};
 struct CpuStats {
     pub user: u64,
     pub nice: u64,
@@ -23,47 +23,62 @@ impl CPUInfo {
     }
 }
 
-fn collect_cpu_stats() -> CpuStats {
-    let content = fs::read_to_string("/proc/stat").expect("error reading cpu stats");
-    let stats: Vec<&str> = content
-        .lines()
-        .next()
-        .expect("CPU stats not found")
-        .split_whitespace()
-        .collect();
-
-    CpuStats {
-        user: stats[1].parse().expect("Invalid user stat"),
-        nice: stats[2].parse().expect("Invalid nice stat"),
-        system: stats[3].parse().expect("Invalid system stat"),
-        idle: stats[4].parse().expect("Invalid idle stat"),
-        iowait: stats[5].parse().expect("Invalid iowait stat"),
-        irq: stats[6].parse().expect("Invalid irq stat"),
-        softirq: stats[7].parse().expect("Invalid softirq stat"),
-        steal: stats[8].parse().expect("Invalid steal stat"),
-    }
+fn collect_cpu_stats() -> io::Result<CpuStats> {
+    parse_cpu_stats(&fs::read_to_string("/proc/stat")?)
 }
-pub fn collect_cpu_info(cpu_info: &mut CPUInfo) {
-    let new_stat: CpuStats = collect_cpu_stats();
+
+fn parse_cpu_stats(content: &str) -> io::Result<CpuStats> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid /proc/stat");
+    let mut stats = content.lines().next().ok_or_else(invalid)?.split_whitespace().skip(1);
+    let mut next = || stats.next().and_then(|v| v.parse::<u64>().ok()).ok_or_else(invalid);
+
+    Ok(CpuStats {
+        user: next()?,
+        nice: next()?,
+        system: next()?,
+        idle: next()?,
+        iowait: next()?,
+        irq: next()?,
+        softirq: next()?,
+        steal: next()?,
+    })
+}
+
+pub fn collect_cpu_info(cpu_info: &mut CPUInfo) -> io::Result<()> {
+    let new_stat = collect_cpu_stats()?;
     match &cpu_info.prev {
         None => {}
         Some(prev) => calculate_stat(prev, &new_stat, &mut cpu_info.cpu_stat),
     }
     cpu_info.prev = Some(new_stat);
+    Ok(())
 }
 
 fn calculate_stat(prev: &CpuStats, curr: &CpuStats, cpu_stat: &mut f64) {
-    let user = curr.user - prev.user;
-    let nice = curr.nice - prev.nice;
-    let system = curr.system - prev.system;
-    let idle = curr.idle - prev.idle;
-    let iowait = curr.iowait - prev.iowait;
-    let irq = curr.irq - prev.irq;
-    let softirq = curr.softirq - prev.softirq;
-    let steal = curr.steal - prev.steal;
+    let user = curr.user.saturating_sub(prev.user);
+    let nice = curr.nice.saturating_sub(prev.nice);
+    let system = curr.system.saturating_sub(prev.system);
+    let idle = curr.idle.saturating_sub(prev.idle);
+    let iowait = curr.iowait.saturating_sub(prev.iowait);
+    let irq = curr.irq.saturating_sub(prev.irq);
+    let softirq = curr.softirq.saturating_sub(prev.softirq);
+    let steal = curr.steal.saturating_sub(prev.steal);
 
     let total_time = user + nice + system + idle + iowait + irq + softirq + steal;
     let idle_time = idle + iowait;
     let stat = ((total_time - idle_time) as f64 / total_time as f64) * 100.0;
     *cpu_stat = stat;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_stat_is_error_not_panic() {
+        assert!(parse_cpu_stats("cpu 1 2 3 4 5 6 7 8").is_ok());
+        for bad in ["", "cpu 1 2 3", "cpu 1 2 x 4 5 6 7 8"] {
+            assert!(parse_cpu_stats(bad).is_err());
+        }
+    }
 }
