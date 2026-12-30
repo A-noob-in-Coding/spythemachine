@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>spytheserver</title>
+<style>
+  :root {
+    --ink: #161a30; --pane: #1e2340; --rule: #333a63;
+    --text: #dce1f9; --dim: #929ac4;
+    --cpu: #ffb454; --mem: #5ccfe6; --cache: #3d6f96; --swap: #c3a6ff; --bad: #ff7a88;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    background: var(--ink); color: var(--text);
+    font: 15px/1.5 "JetBrains Mono", "Iosevka", "Cascadia Code", ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+    padding: clamp(16px, 4vw, 40px);
+  }
+  main { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--rule); }
+  #link { border: 1px solid var(--rule); border-radius: 999px; padding: 2px 12px; font-size: 13px; }
+  h1 { font-size: 18px; }
+  h2 { font-size: 15px; }
+  #link::before { content: "● "; color: var(--mem); }
+  #link.down::before { color: var(--bad); }
+  section { background: var(--pane); border: 1px solid var(--rule); border-radius: 6px; padding: 20px; min-width: 0; }
+  .row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .top { align-items: flex-start; }
+  .note { color: var(--dim); font-size: 13px; }
+  .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 16px; }
+  #cpu { font-size: clamp(40px, 9vw, 72px); line-height: 1; color: var(--cpu); font-weight: 700; }
+
+  /* CPU history: one column per sample, cut into terminal-like cells */
+  #history {
+    display: grid; grid-template-columns: repeat(60, 1fr); gap: 2px; align-items: end;
+    height: 180px;
+    -webkit-mask: repeating-linear-gradient(to top, #000 0 7px, transparent 7px 9px);
+    mask: repeating-linear-gradient(to top, #000 0 7px, transparent 7px 9px);
+  }
+  #history i { background: var(--cpu); height: 0; }
+  .chart { display: grid; grid-template-columns: 1fr auto; gap: 10px; margin-top: 16px; }
+  .plot { min-width: 0; border-block: 1px solid var(--rule);
+    background: repeating-linear-gradient(to top, transparent 0 calc(25% - 1px), var(--rule) calc(25% - 1px) 25%); }
+  .scale { display: flex; flex-direction: column; justify-content: space-between; margin-block: -8px; text-align: right; }
+
+  .bar { display: flex; height: 22px; margin: 12px 0; background: var(--ink); border-radius: 3px; overflow: hidden; }
+  .bar span { width: 0; }
+  dl { display: flex; flex-wrap: wrap; gap: 8px 32px; }
+  dt { color: var(--dim); }
+  dt::before { content: "■ "; color: var(--key, var(--rule)); }
+  summary { cursor: pointer; font-weight: 700; }
+  summary:focus-visible { outline: 2px solid var(--mem); outline-offset: 4px; }
+  pre { color: var(--dim); margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .stale section { opacity: .5; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>spytheserver</h1>
+    <p id="link" class="down" role="status">Connecting</p>
+  </header>
+
+  <section>
+    <div class="row top">
+      <div>
+        <h2>CPU, last 60 samples</h2>
+        <p class="note" id="summary">No samples yet</p>
+      </div>
+      <output id="cpu">--</output>
+    </div>
+    <div class="chart">
+      <div class="plot"><div id="history" role="img" aria-label="CPU usage history"></div></div>
+      <div class="scale note" aria-hidden="true"><span>100%</span><span>50%</span><span>0%</span></div>
+    </div>
+  </section>
+
+  <div class="pair">
+  <section>
+    <div class="row"><h2>Memory</h2><span id="memTotal">--</span></div>
+    <div class="bar" aria-hidden="true">
+      <span id="usedBar" style="background: var(--mem)"></span>
+      <span id="cacheBar" style="background: var(--cache)"></span>
+    </div>
+    <dl>
+      <div><dt style="--key: var(--mem)">Used</dt><dd id="used">--</dd></div>
+      <div><dt style="--key: var(--cache)">Cached</dt><dd id="cached">--</dd></div>
+      <div><dt>Not used or cached</dt><dd id="free">--</dd></div>
+    </dl>
+  </section>
+
+  <section>
+    <div class="row"><h2>Swap</h2><span id="swap">--</span></div>
+    <div class="bar" aria-hidden="true"><span id="swapBar" style="background: var(--swap)"></span></div>
+  </section>
+  </div>
+
+  <section>
+    <details>
+    <summary>Last packet</summary>
+    <pre id="raw">Nothing received. Start the server: cargo run --bin server</pre>
+    </details>
+  </section>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const columns = Array.from({ length: 60 }, () => $("history").appendChild(document.createElement("i")));
+  const history = [];
+  let lastSeq;
+
+  const size = mb => mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : mb + " MB";
+  const pct = (part, total) => total > 0 ? Math.min(100, Math.max(0, part / total * 100)) : 0;
+
+  function status(text, ok) {
+    $("link").textContent = text;
+    $("link").className = ok ? "" : "down";
+    document.body.classList.toggle("stale", !ok);
+  }
+
+  function show(text) {
+    const v = {};
+    for (const line of text.split("\n")) {
+      const [key, value] = line.split(": ");
+      v[key] = parseFloat(value);
+    }
+    const total = v["Total RAM"], used = v["Used RAM"], cached = v["Cached"];
+    const swapTotal = v["Total Swap"], swapUsed = v["Used Swap"], cpu = v["CPU Usage"];
+    if (![total, used, cached, swapTotal, swapUsed, cpu].every(Number.isFinite)) return;
+
+    $("cpu").textContent = cpu.toFixed(1) + "%";
+    history.push(cpu);
+    if (history.length > 60) history.shift();
+    columns.forEach((c, i) => c.style.height = pct(history[i - 60 + history.length] ?? 0, 100) + "%");
+    $("summary").textContent = `Average ${(history.reduce((a, b) => a + b, 0) / history.length).toFixed(1)}%, peak ${Math.max(...history).toFixed(1)}%`;
+    $("history").setAttribute("aria-label",
+      `CPU usage history, now ${cpu.toFixed(1)}%, peak ${Math.max(...history).toFixed(1)}%`);
+
+    $("memTotal").textContent = size(total) + " total";
+    $("used").textContent = `${size(used)} (${pct(used, total).toFixed(0)}%)`;
+    $("cached").textContent = size(cached);
+    $("free").textContent = size(Math.max(0, total - used - cached));
+    $("usedBar").style.width = pct(used, total) + "%";
+    $("cacheBar").style.width = Math.min(pct(cached, total), 100 - pct(used, total)) + "%";
+
+    $("swap").textContent = swapTotal ? `${size(swapUsed)} of ${size(swapTotal)} used` : "No swap configured";
+    $("swapBar").style.width = pct(swapUsed, swapTotal) + "%";
+  }
+
+  async function poll() {
+    try {
+      const res = await fetch("/stats", { signal: AbortSignal.timeout(3000) });
+      if (res.status === 204) {
+        status("Waiting for the server", false);
+      } else {
+        const text = await res.text();
+        const age = Number(res.headers.get("X-Age-Ms")) / 1000;
+        const from = res.headers.get("X-From");
+        status(age < 6 ? `Live from ${from}` : `No data from ${from} for ${Math.round(age)}s`, age < 6);
+        const seq = res.headers.get("X-Seq");
+        if (seq !== lastSeq) {
+          lastSeq = seq;
+          $("raw").textContent = text;
+          show(text);
+        }
+      }
+    } catch {
+      status("Client not reachable. Start it: cargo run --bin client", false);
+    }
+    setTimeout(poll, 1000);
+  }
+  poll();
+</script>
+</body>
+</html>
