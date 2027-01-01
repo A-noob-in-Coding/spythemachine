@@ -10,7 +10,7 @@ fn main() {
     let target = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:9000".to_string());
-    let socket = UdpSocket::bind("0.0.0.0:0").expect("Failed to bind server socket");
+    let socket = UdpSocket::bind("0.0.0.0:0").expect("Failed to bind agent socket");
 
     let mut memory_info: MemoryInfo = MemoryInfo::new();
     let mut cpu_info = CPUInfo::new();

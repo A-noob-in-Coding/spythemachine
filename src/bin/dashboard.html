@@ -99,7 +99,7 @@
   <section>
     <details>
     <summary>Last packet</summary>
-    <pre id="raw">Nothing received. Start the server: cargo run --bin server</pre>
+    <pre id="raw">Nothing received. Start the agent: cargo run --bin agent</pre>
     </details>
   </section>
 </main>
@@ -151,7 +151,7 @@
     try {
       const res = await fetch("/stats", { signal: AbortSignal.timeout(3000) });
       if (res.status === 204) {
-        status("Waiting for the server", false);
+        status("Waiting for an agent", false);
       } else {
         const text = await res.text();
         const age = Number(res.headers.get("X-Age-Ms")) / 1000;
